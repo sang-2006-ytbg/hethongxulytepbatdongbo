@@ -49,13 +49,13 @@ public static class FileEndpoints
             return Results.BadRequest(new ApiError("FILE_TOO_LARGE", "Tệp vượt quá giới hạn 50 MB."));
 
         var storagePath = config["Storage:RootPath"] ?? "/app/storage";
-        var uploadDir   = Path.Combine(storagePath, "uploads");
+        var uploadDir   = System.IO.Path.Combine(storagePath, "uploads");
         Directory.CreateDirectory(uploadDir);
 
         var fileId       = Guid.NewGuid();
-        var safeFileName = Path.GetFileName(file.FileName);
+        var safeFileName = System.IO.Path.GetFileName(file.FileName);
         var storedName   = $"{fileId}_{safeFileName}";
-        var fullPath     = Path.Combine(uploadDir, storedName);
+        var fullPath     = System.IO.Path.Combine(uploadDir, storedName);
 
         await using (var stream = System.IO.File.Create(fullPath))
             await file.CopyToAsync(stream);
