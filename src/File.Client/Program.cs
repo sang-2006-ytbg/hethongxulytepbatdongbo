@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 using Shared.Contracts.Dtos;
 using Shared.Contracts.Messaging;
@@ -167,11 +168,102 @@ Console.WriteLine($"   ⚠ {badErr?.Code}: {badErr?.Message}");
 Console.ResetColor();
 Console.WriteLine();
 
+// ─── 10. GraphQL — Truy vấn rút gọn (tránh over-fetching) ───────────────────
+// 4.1.2 & 4.3.2: Máy khách chỉ chọn đúng trường cần dùng, không lấy dư dữ liệu.
+var compactQuery = """
+query {
+  files {
+    id
+    originalFileName
+    sizeBytes
+  }
+}
+""";
+await SendGraphqlQueryAsync(
+    http,
+    "▶ [10] GraphQL — Truy vấn rút gọn danh sách tệp (chỉ id, originalFileName, sizeBytes)",
+    compactQuery);
+
+// ─── 11. GraphQL — Truy vấn tổng hợp & lồng quan hệ (tránh under-fetching) ─
+// Gom thống kê hệ thống + job Completed + tệp gốc trong 1 request POST /graphql duy nhất.
+var dashboardQuery = """
+query {
+  summary {
+    totalFiles
+    totalJobs
+    pendingCount
+    processingCount
+    completedCount
+    failedCount
+  }
+  jobs(status: "Completed") {
+    id
+    jobType
+    status
+    downloadUrl
+    file {
+      originalFileName
+      contentType
+    }
+  }
+}
+""";
+await SendGraphqlQueryAsync(
+    http,
+    "▶ [11] GraphQL — Truy vấn tổng hợp Dashboard (summary + jobs lồng file)",
+    dashboardQuery);
+
+// ─── 12. GraphQL — Truy vấn trường không hợp lệ (kiểm tra ràng buộc Schema) ─
+// Chứng minh máy chủ kiểm soát lược đồ chặt chẽ (storedPath không được công bố).
+var invalidQuery = """
+query {
+  files {
+    id
+    storedPath
+  }
+}
+""";
+await SendGraphqlQueryAsync(
+    http,
+    "▶ [12] GraphQL — Truy vấn trường không hỗ trợ (kỳ vọng lỗi Schema)",
+    invalidQuery);
+
 Console.ForegroundColor = ConsoleColor.Green;
-Console.WriteLine("✔ Demo Buổi 3 hoàn tất — REST + SignalR hoạt động đúng chuẩn.");
+Console.WriteLine("✔ Demo Buổi 4 hoàn tất — REST + SignalR + GraphQL hoạt động đúng chuẩn.");
 Console.ResetColor();
 
 // ─── Hàm tiện ích ────────────────────────────────────────────────────────────
+static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)
+{
+    Console.WriteLine(title);
+
+    var response = await http.PostAsJsonAsync("/graphql", new GraphqlRequest(query));
+    var body     = await response.Content.ReadFromJsonAsync<GraphqlResponse>();
+
+    if (body?.Errors is { Count: > 0 })
+    {
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine(
+            $"   ⚠ GraphQL Errors (HTTP {(int)response.StatusCode}): {string.Join("; ", body.Errors.Select(e => e.Message))}");
+        Console.ResetColor();
+        Console.WriteLine();
+        return;
+    }
+
+    if (!response.IsSuccessStatusCode)
+    {
+        await PrintErrorAsync(response, "POST /graphql");
+        Console.WriteLine();
+        return;
+    }
+
+    var formattedJson = JsonSerializer.Serialize(
+        body?.Data,
+        new JsonSerializerOptions { WriteIndented = true });
+    Console.WriteLine(formattedJson);
+    Console.WriteLine();
+}
+
 static async Task PrintErrorAsync(HttpResponseMessage response, string action)
 {
     Console.ForegroundColor = ConsoleColor.Red;
