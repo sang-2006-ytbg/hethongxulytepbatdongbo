@@ -144,21 +144,53 @@ Console.WriteLine();
 // sau khi SignalR báo xong — không phải polling liên tục.
 Console.WriteLine("▶ [7] Xác nhận trạng thái cuối bằng REST (GET /jobs/{id})...");
 var latestJob = await http.GetFromJsonAsync<JobDto>($"/jobs/{createdJob.Id}");
-Console.ForegroundColor = ConsoleColor.Green;
+Console.ForegroundColor = latestJob?.Status == "Completed" ? ConsoleColor.Green : ConsoleColor.Red;
 Console.WriteLine($"   ✓ Trạng thái REST xác nhận: {latestJob?.Status}");
+if (latestJob?.Status == "Completed")
+{
+    Console.WriteLine($"     ResultFileName  = {latestJob.ResultFileName}");
+    Console.WriteLine($"     ResultSizeBytes = {latestJob.ResultSizeBytes}");
+    Console.WriteLine($"     DownloadUrl     = {latestJob.DownloadUrl}");
+}
+else if (!string.IsNullOrWhiteSpace(latestJob?.ErrorMessage))
+{
+    Console.WriteLine($"     ErrorMessage    = {latestJob.ErrorMessage}");
+}
 Console.ResetColor();
 Console.WriteLine();
 
-// ─── 8. Lấy danh sách jobs (GET /jobs) ──────────────────────────────────────
-Console.WriteLine("▶ [8] Lấy danh sách jobs (GET /jobs)...");
+// ─── 8. Tải tệp kết quả đã xử lý (GET /files/{id}/result) ───────────────────
+Console.WriteLine("▶ [8] Tải tệp kết quả đã xử lý bởi File.GrpcService...");
+var resultResponse = await http.GetAsync($"/files/{uploadedFile.Id}/result?jobId={createdJob.Id}");
+if (resultResponse.IsSuccessStatusCode)
+{
+    var resultBytes = await resultResponse.Content.ReadAsByteArrayAsync();
+    var fileName    = resultResponse.Content.Headers.ContentDisposition?.FileNameStar
+                      ?? resultResponse.Content.Headers.ContentDisposition?.FileName
+                      ?? latestJob?.ResultFileName;
+    Console.ForegroundColor = ConsoleColor.Green;
+    Console.WriteLine($"   ✓ Tải thành công (HTTP {(int)resultResponse.StatusCode}): {fileName} ({resultBytes.Length} bytes)");
+    Console.ResetColor();
+}
+else
+{
+    var err = await resultResponse.Content.ReadFromJsonAsync<ApiError>();
+    Console.ForegroundColor = ConsoleColor.Yellow;
+    Console.WriteLine($"   ⚠ HTTP {(int)resultResponse.StatusCode} {err?.Code}: {err?.Message}");
+    Console.ResetColor();
+}
+Console.WriteLine();
+
+// ─── 9. Lấy danh sách jobs (GET /jobs) ──────────────────────────────────────
+Console.WriteLine("▶ [9] Lấy danh sách jobs (GET /jobs)...");
 var allJobs = await http.GetFromJsonAsync<List<JobDto>>("/jobs");
 Console.WriteLine($"   ✓ Tổng số jobs: {allJobs?.Count ?? 0}");
 foreach (var j in allJobs ?? [])
     Console.WriteLine($"     - [{j.Id}] {j.JobType} | Status={j.Status} | File={j.OriginalFileName}");
 Console.WriteLine();
 
-// ─── 9. Gửi request sai JobType (kỳ vọng 400) ───────────────────────────────
-Console.WriteLine("▶ [9] Gửi job với loại xử lý không hợp lệ — kỳ vọng 400...");
+// ─── 10. Gửi request sai JobType (kỳ vọng 400) ──────────────────────────────
+Console.WriteLine("▶ [10] Gửi job với loại xử lý không hợp lệ — kỳ vọng 400...");
 var badJobResponse = await http.PostAsJsonAsync("/jobs", new CreateJobRequest(
     uploadedFile.Id, "invalid_type"));
 Console.WriteLine($"   HTTP {(int)badJobResponse.StatusCode} {badJobResponse.StatusCode}");
@@ -168,7 +200,7 @@ Console.WriteLine($"   ⚠ {badErr?.Code}: {badErr?.Message}");
 Console.ResetColor();
 Console.WriteLine();
 
-// ─── 10. GraphQL — Truy vấn rút gọn (tránh over-fetching) ───────────────────
+// ─── 11. GraphQL — Truy vấn rút gọn (tránh over-fetching) ───────────────────
 // 4.1.2 & 4.3.2: Máy khách chỉ chọn đúng trường cần dùng, không lấy dư dữ liệu.
 var compactQuery = """
 query {
@@ -181,10 +213,10 @@ query {
 """;
 await SendGraphqlQueryAsync(
     http,
-    "▶ [10] GraphQL — Truy vấn rút gọn danh sách tệp (chỉ id, originalFileName, sizeBytes)",
+    "▶ [11] GraphQL — Truy vấn rút gọn danh sách tệp (chỉ id, originalFileName, sizeBytes)",
     compactQuery);
 
-// ─── 11. GraphQL — Truy vấn tổng hợp & lồng quan hệ (tránh under-fetching) ─
+// ─── 12. GraphQL — Truy vấn tổng hợp & lồng quan hệ (tránh under-fetching) ─
 // Gom thống kê hệ thống + job Completed + tệp gốc trong 1 request POST /graphql duy nhất.
 var dashboardQuery = """
 query {
@@ -200,6 +232,8 @@ query {
     id
     jobType
     status
+    resultFileName
+    resultSizeBytes
     downloadUrl
     file {
       originalFileName
@@ -210,10 +244,10 @@ query {
 """;
 await SendGraphqlQueryAsync(
     http,
-    "▶ [11] GraphQL — Truy vấn tổng hợp Dashboard (summary + jobs lồng file)",
+    "▶ [12] GraphQL — Truy vấn tổng hợp Dashboard (summary + jobs lồng file)",
     dashboardQuery);
 
-// ─── 12. GraphQL — Truy vấn trường không hợp lệ (kiểm tra ràng buộc Schema) ─
+// ─── 13. GraphQL — Truy vấn trường không hợp lệ (kiểm tra ràng buộc Schema) ─
 // Chứng minh máy chủ kiểm soát lược đồ chặt chẽ (storedPath không được công bố).
 var invalidQuery = """
 query {
@@ -225,11 +259,11 @@ query {
 """;
 await SendGraphqlQueryAsync(
     http,
-    "▶ [12] GraphQL — Truy vấn trường không hỗ trợ (kỳ vọng lỗi Schema)",
+    "▶ [13] GraphQL — Truy vấn trường không hỗ trợ (kỳ vọng lỗi Schema)",
     invalidQuery);
 
 Console.ForegroundColor = ConsoleColor.Green;
-Console.WriteLine("✔ Demo Buổi 4 hoàn tất — REST + SignalR + GraphQL hoạt động đúng chuẩn.");
+Console.WriteLine("✔ Demo Buổi 5 hoàn tất — REST + SignalR + GraphQL + gRPC nội bộ hoạt động đúng chuẩn.");
 Console.ResetColor();
 
 // ─── Hàm tiện ích ────────────────────────────────────────────────────────────
