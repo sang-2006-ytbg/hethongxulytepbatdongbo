@@ -91,38 +91,39 @@ public static class FileEndpoints
         return Results.Ok(ToDto(entity, store));
     }
 
-    static IResult GetFileResult(Guid id, IAppStore store)
+    static IResult GetFileResult(Guid id, Guid? jobId, IAppStore store)
     {
         var file = store.GetFile(id);
         if (file is null)
             return Results.NotFound(new ApiError("FILE_NOT_FOUND", $"Không tìm thấy tệp với id = {id}."));
 
-        var latestJob = store.GetJobsByFileId(id)
-            .OrderByDescending(j => j.CreatedAt)
-            .FirstOrDefault();
+        var jobs = store.GetJobsByFileId(id);
+        var targetJob = jobId.HasValue
+            ? jobs.FirstOrDefault(j => j.Id == jobId.Value)
+            : jobs.OrderByDescending(j => j.CreatedAt).FirstOrDefault();
 
-        if (latestJob is null)
+        if (targetJob is null)
             return Results.NotFound(new ApiError(
-                "FILE_OR_JOB_NOT_FOUND", "Tệp chưa có yêu cầu xử lý nào."));
+                "FILE_OR_JOB_NOT_FOUND", "Không tìm thấy yêu cầu xử lý cho tệp này."));
 
-        if (latestJob.Status is JobStatuses.Pending or JobStatuses.Processing)
+        if (targetJob.Status is JobStatuses.Pending or JobStatuses.Processing)
             return Results.BadRequest(new ApiError(
                 "JOB_NOT_COMPLETED",
-                $"Tệp đang ở trạng thái {latestJob.Status}, chưa có kết quả."));
+                $"Tệp đang ở trạng thái {targetJob.Status}, chưa có kết quả."));
 
-        if (latestJob.Status == JobStatuses.Failed)
+        if (targetJob.Status == JobStatuses.Failed)
             return Results.BadRequest(new ApiError(
-                "JOB_FAILED", latestJob.ErrorMessage ?? "Xử lý tệp thất bại."));
+                "JOB_FAILED", targetJob.ErrorMessage ?? "Xử lý tệp thất bại."));
 
         // Completed — trả về luồng tệp để tải về
-        if (!System.IO.File.Exists(latestJob.ResultPath))
+        if (string.IsNullOrWhiteSpace(targetJob.ResultPath) || !System.IO.File.Exists(targetJob.ResultPath))
             return Results.NotFound(new ApiError(
                 "RESULT_FILE_MISSING", "Tệp kết quả không tìm thấy trên máy chủ."));
 
-        var stream = System.IO.File.OpenRead(latestJob.ResultPath!);
+        var stream = System.IO.File.OpenRead(targetJob.ResultPath);
         return Results.File(stream,
-            latestJob.ResultContentType ?? "application/octet-stream",
-            fileDownloadName: latestJob.ResultFileName);
+            targetJob.ResultContentType ?? "application/octet-stream",
+            fileDownloadName: targetJob.ResultFileName);
     }
 
     // ─── Mapper ──────────────────────────────────────────────────────────────

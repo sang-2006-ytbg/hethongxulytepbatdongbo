@@ -1,6 +1,8 @@
+using AsyncFileProcessor.Grpc;
 using File.Api.Data;
 using File.Api.Data.Entities;
 using File.Api.Hubs;
+using Grpc.Core;
 using Microsoft.AspNetCore.SignalR;
 using Shared.Contracts.Constants;
 using Shared.Contracts.Dtos;
@@ -14,9 +16,9 @@ public static class JobEndpoints
     {
         var group = app.MapGroup("/jobs").WithTags("Jobs");
 
-        // POST /jobs — Tạo job xử lý tệp
+        // POST /jobs — Tạo job xử lý tệp và chuyển sang dịch vụ gRPC nội bộ
         group.MapPost("/", CreateJob)
-             .WithSummary("Tạo job xử lý tệp và đưa vào hàng đợi");
+             .WithSummary("Tạo job xử lý tệp");
 
         // GET /jobs — Danh sách jobs (hỗ trợ lọc ?status=&fileId=)
         group.MapGet("/", GetAllJobs)
@@ -32,10 +34,12 @@ public static class JobEndpoints
     // ─── Handlers ────────────────────────────────────────────────────────────
 
     static IResult CreateJob(
-        CreateJobRequest                   request,
-        IAppStore                          store,
-        IHubContext<JobStatusHub>          hubContext,
-        ILogger<Program>                   logger)
+        CreateJobRequest                  request,
+        IAppStore                         store,
+        FileProcessor.FileProcessorClient grpcClient,
+        IHubContext<JobStatusHub>         hubContext,
+        IConfiguration                    config,
+        ILogger<Program>                  logger)
     {
         // Kiểm tra tệp tồn tại
         var file = store.GetFile(request.FileId);
@@ -64,9 +68,9 @@ public static class JobEndpoints
             "[Job] Đã tạo: {JobId} | File: {FileId} | Loại: {Type} | CorrelationId: {CorrId}",
             job.Id, job.FileId, job.JobType, job.CorrelationId);
 
-        // 3.3.1: Khởi động tác vụ nền mô phỏng xử lý → đẩy trạng thái qua SignalR
-        // Trong hệ thống thật, phần này sẽ do Worker Service xử lý (các buổi sau).
-        _ = SimulateProcessingAsync(job.Id, store, hubContext, logger);
+        // 5.3.2: Gọi dịch vụ xử lý nội bộ qua gRPC ở nền và đẩy cập nhật qua SignalR
+        var deadlineSeconds = config.GetValue("Grpc:DeadlineSeconds", 30);
+        _ = ProcessViaGrpcAsync(job, file, deadlineSeconds, store, grpcClient, hubContext, logger);
 
         return Results.Created($"/jobs/{job.Id}", ToDto(job, file.OriginalFileName));
     }
@@ -107,35 +111,83 @@ public static class JobEndpoints
         return Results.Ok(ToDto(job, file?.OriginalFileName ?? string.Empty));
     }
 
-    // ─── Mô phỏng xử lý bất đồng bộ (Buổi 3) ────────────────────────────────
-    // Hàm này lần lượt chuyển trạng thái job và đẩy thông báo SignalR tới nhóm.
-    // Trong hệ thống thực tế, luồng này sẽ được thay bằng Worker Service + hàng đợi.
+    // ─── Gọi dịch vụ gRPC nội bộ & đẩy SignalR (Buổi 5) ───────────────────────
 
-    static async Task SimulateProcessingAsync(
-        Guid                      jobId,
-        IAppStore                 store,
-        IHubContext<JobStatusHub> hubContext,
-        ILogger                   logger)
+    static async Task ProcessViaGrpcAsync(
+        JobEntity                         job,
+        FileEntity                        file,
+        int                               deadlineSeconds,
+        IAppStore                         store,
+        FileProcessor.FileProcessorClient grpcClient,
+        IHubContext<JobStatusHub>         hubContext,
+        ILogger                           logger)
     {
-        await Task.Delay(TimeSpan.FromSeconds(1));
-        await UpdateStatusAsync(jobId, JobStatuses.Processing, store, hubContext, logger);
+        try
+        {
+            // Chờ ngắn để máy khách kịp đăng ký WatchJob trên SignalR
+            await Task.Delay(TimeSpan.FromMilliseconds(400));
 
-        await Task.Delay(TimeSpan.FromSeconds(2));
-        await UpdateStatusAsync(jobId, JobStatuses.Completed, store, hubContext, logger);
+            store.MarkProcessing(job.Id);
+            await PublishStatusAsync(job.Id, JobStatuses.Processing, hubContext, logger);
+
+            var grpcRequest = new ProcessFileRequest
+            {
+                JobId            = job.Id.ToString(),
+                FileId           = file.Id.ToString(),
+                OriginalFileName = file.OriginalFileName,
+                StoredFileName   = file.StoredFileName,
+                ContentType      = file.ContentType,
+                JobType          = job.JobType,
+                TargetFormat     = job.TargetFormat ?? string.Empty,
+                CorrelationId    = job.CorrelationId,
+            };
+
+            logger.LogInformation(
+                "[gRPC Client] Gửi yêu cầu xử lý Job {JobId} sang File.GrpcService (Deadline: {Deadline}s)...",
+                job.Id, deadlineSeconds);
+
+            var reply = await grpcClient.ProcessFileAsync(
+                grpcRequest,
+                deadline: DateTime.UtcNow.AddSeconds(deadlineSeconds));
+
+            store.CompleteJob(
+                job.Id,
+                reply.ResultFileName,
+                reply.ResultPath,
+                reply.ResultContentType,
+                reply.ResultSizeBytes);
+
+            await PublishStatusAsync(job.Id, JobStatuses.Completed, hubContext, logger);
+
+            logger.LogInformation(
+                "[gRPC Client] Hoàn tất Job {JobId} bởi {Processor} → {FileName} ({Size} bytes)",
+                job.Id, reply.ProcessorName, reply.ResultFileName, reply.ResultSizeBytes);
+        }
+        catch (RpcException ex)
+        {
+            var errorMsg = $"gRPC [{ex.StatusCode}]: {ex.Status.Detail}";
+            logger.LogError(ex, "[gRPC Client] Lỗi xử lý Job {JobId}: {Error}", job.Id, errorMsg);
+
+            store.FailJob(job.Id, errorMsg);
+            await PublishStatusAsync(job.Id, JobStatuses.Failed, hubContext, logger);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "[Job] Lỗi không mong muốn khi xử lý Job {JobId}", job.Id);
+
+            store.FailJob(job.Id, ex.Message);
+            await PublishStatusAsync(job.Id, JobStatuses.Failed, hubContext, logger);
+        }
     }
 
-    static async Task UpdateStatusAsync(
+    static async Task PublishStatusAsync(
         Guid                      jobId,
         string                    status,
-        IAppStore                 store,
         IHubContext<JobStatusHub> hubContext,
         ILogger                   logger)
     {
-        store.UpdateJobStatus(jobId, status);
-
         var message = new JobStatusMessage(jobId, status, DateTimeOffset.UtcNow);
 
-        // Gửi thông báo tới đúng nhóm máy khách đang theo dõi job này
         await hubContext.Clients
             .Group(JobGroups.ForJob(jobId))
             .SendAsync("JobStatusChanged", message);
