@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+option csharp_namespace = "AsyncFileProcessor.Grpc";
+
+package fileprocessor;
+
+// Hợp đồng giao tiếp nội bộ gRPC cho dịch vụ xử lý tệp (Buổi 5)
+service FileProcessor {
+  // Kiểm tra trạng thái sẵn sàng của dịch vụ gRPC nội bộ
+  rpc Ping (PingRequest) returns (PingReply);
+
+  // Thực thi xử lý tệp theo JobType (Compress, Thumbnail, ConvertFormat)
+  rpc ProcessFile (ProcessFileRequest) returns (ProcessFileReply);
+}
+
+message PingRequest {
+  string caller = 1;
+}
+
+message PingReply {
+  string service_name = 1;
+  string status       = 2;
+}
+
+message ProcessFileRequest {
+  string job_id             = 1;
+  string file_id            = 2;
+  string original_file_name = 3;
+  string stored_file_name   = 4;
+  string content_type       = 5;
+  string job_type           = 6;
+  string target_format      = 7;
+  string correlation_id     = 8;
+}
+
+message ProcessFileReply {
+  string job_id              = 1;
+  string result_file_name    = 2;
+  string result_path         = 3;
+  string result_content_type = 4;
+  int64  result_size_bytes   = 5;
+  string processor_name      = 6;
+}
