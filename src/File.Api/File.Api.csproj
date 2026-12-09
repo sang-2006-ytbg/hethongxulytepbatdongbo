@@ -11,6 +11,16 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Protobuf Include="..\File.GrpcService\Protos\file_processing.proto" GrpcServices="Client" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Google.Protobuf" Version="3.36.2" />
+    <PackageReference Include="Grpc.Net.Client" Version="2.85.0" />
+    <PackageReference Include="Grpc.Tools" Version="2.86.0">
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
     <PackageReference Include="HotChocolate.AspNetCore" Version="15.*" />
   </ItemGroup>
 </Project>
