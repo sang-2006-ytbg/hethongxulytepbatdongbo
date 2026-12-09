@@ -1,10 +1,10 @@
 using File.Api.Data.Entities;
+using Shared.Contracts.Constants;
 
 namespace File.Api.Data;
 
 /// <summary>
-/// Lưu trữ dữ liệu in-memory — dùng cho giai đoạn Buổi 2 (chưa có Database).
-/// Interface này sẽ được thay bằng EF Core + PostgreSQL ở các buổi sau.
+/// Lưu trữ dữ liệu in-memory dùng chung cho các endpoint và resolver.
 /// </summary>
 public interface IAppStore
 {
@@ -19,8 +19,10 @@ public interface IAppStore
     IReadOnlyList<JobEntity> GetAllJobs();
     IReadOnlyList<JobEntity> GetJobsByFileId(Guid fileId);
 
-    /// <summary>Cập nhật trạng thái job — dùng bởi luồng mô phỏng SignalR (Buổi 3).</summary>
     JobEntity? UpdateJobStatus(Guid id, string status);
+    JobEntity? MarkProcessing(Guid id);
+    JobEntity? CompleteJob(Guid id, string resultFileName, string resultPath, string resultContentType, long resultSizeBytes);
+    JobEntity? FailJob(Guid id, string errorMessage);
 }
 
 public sealed class InMemoryAppStore : IAppStore
@@ -66,14 +68,48 @@ public sealed class InMemoryAppStore : IAppStore
         lock (_lock) return _jobs.Where(j => j.FileId == fileId).ToList();
     }
 
-    public JobEntity? UpdateJobStatus(Guid id, string status)
+    public JobEntity? UpdateJobStatus(Guid id, string status) =>
+        UpdateJob(id, job => job.Status = status);
+
+    public JobEntity? MarkProcessing(Guid id) =>
+        UpdateJob(id, job =>
+        {
+            job.Status    = JobStatuses.Processing;
+            job.StartedAt = DateTimeOffset.UtcNow;
+        });
+
+    public JobEntity? CompleteJob(
+        Guid   id,
+        string resultFileName,
+        string resultPath,
+        string resultContentType,
+        long   resultSizeBytes) =>
+        UpdateJob(id, job =>
+        {
+            job.Status            = JobStatuses.Completed;
+            job.ResultFileName    = resultFileName;
+            job.ResultPath        = resultPath;
+            job.ResultContentType = resultContentType;
+            job.ResultSizeBytes   = resultSizeBytes;
+            job.CompletedAt       = DateTimeOffset.UtcNow;
+        });
+
+    public JobEntity? FailJob(Guid id, string errorMessage) =>
+        UpdateJob(id, job =>
+        {
+            job.Status       = JobStatuses.Failed;
+            job.ErrorMessage = errorMessage;
+            job.CompletedAt  = DateTimeOffset.UtcNow;
+        });
+
+    private JobEntity? UpdateJob(Guid id, Action<JobEntity> mutate)
     {
         lock (_lock)
         {
             var job = _jobs.FirstOrDefault(j => j.Id == id);
             if (job is null) return null;
 
-            job.Status = status;
+            mutate(job);
             return job;
         }
     }
