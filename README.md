@@ -8,19 +8,21 @@
 
 ## Mô tả dự án
 
-Hệ thống cho phép người dùng tải tệp lên và yêu cầu xử lý nền (nén tệp, tạo thumbnail, chuyển định dạng). `File.Api` tiếp nhận yêu cầu qua REST, gọi dịch vụ nội bộ `File.GrpcService` qua gRPC (HTTP/2 + Protocol Buffers), đẩy cập nhật trạng thái thời gian thực tới client qua SignalR và cung cấp điểm cuối GraphQL cho phép truy vấn dữ liệu linh hoạt theo trường.
+Hệ thống cho phép người dùng tải tệp lên và yêu cầu xử lý nền (`Compress`, `Thumbnail`, `ConvertFormat`). `File.Api` tiếp nhận yêu cầu qua REST, đóng gói thông điệp `JobQueuedMessage` vào hàng đợi bền vững `file_processing_queue` trên **RabbitMQ** rồi phản hồi ngay lập tức cho client. Dịch vụ nền **`Processing.Worker`** lắng nghe hàng đợi, xử lý tệp thật bằng `System.IO.Compression` và `SkiaSharp`, lưu kết quả vào thư mục chia sẻ và xác nhận thủ công (`BasicAckAsync`).
+
+Ngoài luồng hàng đợi bất đồng bộ, hệ thống vẫn duy trì điểm cuối GraphQL (`/graphql`), SignalR Hub (`/hubs/job-status`) và dịch vụ gRPC nội bộ (`File.GrpcService`) đã xây dựng ở các buổi trước.
 
 Kiến trúc hệ thống (hiện tại):
 
 ```
-Client ──HTTP/REST + GraphQL──▶  File.Api  ──gRPC (HTTP/2 + Protobuf)──▶  File.GrpcService
-   │                                │                                            │
-   │ ◀──SignalR (push)─────────── [Hub]                                    [File Storage]
-   │                                                                             ▲
-   └──────── GET /files/{id}/result ◀────────────────────────────────────────────┘
+Client ──HTTP/REST + GraphQL──▶  File.Api  ──(Put, Persistent)──▶  RabbitMQ (file_processing_queue)
+   │                                │                                         │
+   │ ◀──SignalR (Hub)───────────────┘                                         ▼ (Consume, autoAck=false)
+   │                                                                   Processing.Worker
+   └────────────────── [File Storage: uploads/ & results/] ◀──────────────────┘
 ```
 
-> **Trạng thái hiện tại (Buổi 5):** Hai dịch vụ chạy độc lập (`File.Api` và `File.GrpcService`) giao tiếp nội bộ qua gRPC dựa trên hợp đồng `.proto`, kết hợp RESTful API, SignalR và GraphQL. Lưu trữ metadata hiện tại vẫn dùng `InMemoryAppStore`.
+> **Trạng thái hiện tại (Buổi 6):** Đã hoàn chỉnh luồng Producer (`File.Api` + `RabbitMqPublisher`) → Broker (`RabbitMQ`) → Consumer (`Processing.Worker` xử lý tệp thật). Lưu trữ metadata hiện tại  vẫn dùng `InMemoryAppStore` và hàng đợi chạy một chiều (chưa có sự kiện phản hồi từ Worker về API).
 
 ---
 
@@ -30,46 +32,47 @@ Client ──HTTP/REST + GraphQL──▶  File.Api  ──gRPC (HTTP/2 + Protob
 AsyncFileProcessor/
 ├── AsyncFileProcessor.sln
 ├── src/
-│   ├── Shared.Contracts/            ← DTOs, Constants, Messages dùng chung
+│   ├── Shared.Contracts/                ← DTOs, Constants, Messages dùng chung
 │   │   ├── Constants/
-│   │   │   ├── JobStatuses.cs       ← Pending, Processing, Completed, Failed
-│   │   │   └── JobTypes.cs          ← Thumbnail, ConvertFormat, Compress
+│   │   │   ├── JobStatuses.cs           ← Pending, Processing, Completed, Failed
+│   │   │   └── JobTypes.cs              ← Thumbnail, ConvertFormat, Compress
 │   │   ├── Dtos/
 │   │   │   ├── ApiError.cs
 │   │   │   ├── FileDtos.cs
 │   │   │   ├── JobDtos.cs
-│   │   │   └── GraphqlDtos.cs       ← GraphqlRequest/Response, SystemSummaryDto
+│   │   │   └── GraphqlDtos.cs           ← GraphqlRequest/Response, SystemSummaryDto
 │   │   └── Messaging/
-│   │       ├── JobQueuedMessage.cs
-│   │       └── JobStatusMessage.cs  ← Thông điệp SignalR
+│   │       ├── JobQueuedMessage.cs      ← Thông điệp đưa vào hàng đợi RabbitMQ
+│   │       ├── JobStatusMessage.cs      ← Thông điệp SignalR
+│   │       └── QueueNames.cs            ← Hằng số tên hàng đợi (file_processing_queue)
 │   │
-│   ├── File.Api/                    ← API hướng máy khách (Minimal API .NET 9 + gRPC Client)
+│   ├── File.Api/                        ← API hướng máy khách (Minimal API .NET 9 + Producer)
 │   │   ├── Data/
-│   │   │   ├── AppStore.cs          ← IAppStore + InMemoryAppStore
-│   │   │   └── Entities/            ← FileEntity, JobEntity
+│   │   │   ├── AppStore.cs              ← IAppStore + InMemoryAppStore
+│   │   │   └── Entities/                ← FileEntity, JobEntity
 │   │   ├── Endpoints/
-│   │   │   ├── FileEndpoints.cs     ← POST/GET /files, GET /files/{id}/result
-│   │   │   └── JobEndpoints.cs      ← POST/GET /jobs + gọi gRPC & SignalR push
-│   │   ├── GraphQL/                 ← Điểm cuối GraphQL (/graphql)
-│   │   │   ├── Query.cs             ← files, file, jobs, job, summary
-│   │   │   └── Types/
-│   │   │       ├── FileGql.cs
-│   │   │       └── JobGql.cs
-│   │   ├── Hubs/                    ← SignalR Hubs (/hubs/job-status)
-│   │   │   ├── JobStatusHub.cs
-│   │   │   └── JobGroups.cs
-│   │   └── Program.cs               ← Đăng ký DI: REST, SignalR, GraphQL, GrpcChannel
+│   │   │   ├── FileEndpoints.cs         ← POST/GET /files, GET /files/{id}/result
+│   │   │   └── JobEndpoints.cs          ← POST /jobs đẩy RabbitMQ + GET /jobs
+│   │   ├── GraphQL/                     ← Điểm cuối GraphQL (/graphql)
+│   │   ├── Hubs/                        ← SignalR Hubs (/hubs/job-status)
+│   │   ├── Messaging/
+│   │   │   └── RabbitMqPublisher.cs     ← Producer gửi JobQueuedMessage vào RabbitMQ
+│   │   └── Program.cs                   ← Đăng ký DI, CorrelationId, /health
 │   │
-│   ├── File.GrpcService/            ← Dịch vụ gRPC nội bộ xử lý tệp (Buổi 5)
-│   │   ├── Protos/
-│   │   │   └── file_processing.proto ← Hợp đồng Proto3 (FileProcessor: Ping, ProcessFile)
+│   ├── Processing.Worker/               ← Dịch vụ xử lý nền RabbitMQ Consumer (Buổi 6)
 │   │   ├── Services/
-│   │   │   └── FileProcessorGrpcService.cs ← Xử lý nén .zip và phản hồi gRPC
-│   │   ├── appsettings.json         ← Kestrel Http2 + Storage:RootPath
+│   │   │   └── FileProcessorService.cs  ← Xử lý thật: Compress, Thumbnail, ConvertFormat
+│   │   ├── Worker.cs                    ← BackgroundService lắng nghe queue, Ack/Nack thủ công
+│   │   ├── appsettings.json
+│   │   ├── appsettings.Development.json
 │   │   └── Program.cs
 │   │
-│   └── File.Client/                 ← Console Client gọi REST + SignalR + GraphQL
-│       └── Program.cs               ← Demo 13 bước kiểm chứng toàn bộ luồng
+│   ├── File.GrpcService/                ← Dịch vụ gRPC nội bộ (Buổi 5)
+│   │   ├── Protos/file_processing.proto
+│   │   └── Services/FileProcessorGrpcService.cs
+│   │
+│   └── File.Client/                     ← Console Client kiểm thử toàn bộ luồng
+│       └── Program.cs                   ← Demo 11 bước: Health, SignalR, Upload, RabbitMQ, GraphQL
 └── README.md
 ```
 
@@ -81,39 +84,33 @@ AsyncFileProcessor/
 
 | Method | Endpoint | Mô tả | HTTP Response |
 |--------|----------|-------|---------------|
-| `GET`  | `/` | Kiểm tra thông tin dịch vụ | `200 OK` |
-| `GET`  | `/health` | Health check kèm trạng thái ping tới `File.GrpcService` | `200 OK` |
+| `GET`  | `/` | Kiểm tra thông tin dịch vụ và cấu hình queue | `200 OK` |
+| `GET`  | `/health` | Health check kiểm tra kết nối `RabbitMQ` và `File.GrpcService` | `200 OK` |
 | `POST` | `/files` | Tải tệp lên (`multipart/form-data`) | `201 Created` |
 | `GET`  | `/files` | Danh sách tệp | `200 OK` |
 | `GET`  | `/files/{id}` | Chi tiết tệp | `200` / `404` |
 | `GET`  | `/files/{id}/result` | Tải tệp kết quả (hỗ trợ `?jobId=`) | `200` / `400` / `404` |
-| `POST` | `/jobs` | Tạo job xử lý và chuyển sang `File.GrpcService` | `201 Created` |
+| `POST` | `/jobs` | Tạo job (`Pending`) và đẩy `JobQueuedMessage` vào RabbitMQ | `201` / `503` |
 | `GET`  | `/jobs` | Danh sách jobs | `200 OK` |
 | `GET`  | `/jobs/{id}` | Trạng thái job | `200` / `404` |
 
-### 2. SignalR Hub (`File.Api`)
+### 2. Hàng đợi RabbitMQ & `Processing.Worker` (Buổi 6)
 
-| Hub URL | Phương thức client gọi | Sự kiện máy chủ đẩy |
-|---------|------------------------|----------------------|
-| `/hubs/job-status` | `WatchJob(jobId)` | `JobStatusChanged(JobStatusMessage)` |
+- **Queue:** `file_processing_queue` (`durable: true`, `exclusive: false`, `autoDelete: false`).
+- **Message:** `JobQueuedMessage` tuần tự hóa UTF-8 JSON với `ContentType = "application/json"`, `Persistent = true`, `CorrelationId` lấy từ Header `X-Correlation-Id`.
+- **Consumer (`Processing.Worker`):**
+  - Tự động kết nối lại nếu RabbitMQ chưa khởi động xong (`ConnectWithRetryAsync` + `AutomaticRecoveryEnabled = true`).
+  - Thiết lập `BasicQosAsync(prefetchCount: 1)` hỗ trợ chạy nhiều Worker cạnh tranh (Competing Consumers).
+  - Xác nhận thủ công (`autoAck: false`): `BasicAckAsync` khi xử lý xong, `BasicNackAsync(..., requeue: false)` khi payload hỏng hoặc thiếu tệp nguồn, `BasicNackAsync(..., requeue: true)` khi lỗi tạm thời.
+- **Xử lý tệp thật (`FileProcessorService`):**
+  - `Compress`: Nén tệp gốc thành `.zip` kèm `manifest.txt` bằng `ZipArchive`.
+  - `Thumbnail`: Thu nhỏ ảnh về chiều rộng `320px` giữ tỷ lệ bằng `SkiaSharp` (xuất `.png`); tự động đóng gói metadata nếu tệp không phải ảnh.
+  - `ConvertFormat`: Chuyển đổi định dạng ảnh sang `.webp` / `.jpg` / `.png`; tự động fallback nếu tệp không phải ảnh.
 
-### 3. GraphQL (`File.Api`)
+### 3. SignalR & GraphQL (`File.Api`)
 
-- `POST /graphql`: Truy vấn chọn lọc trường (`files`, `file`, `jobs`, `job`, `summary`).
-- `GET /graphql`: Giao diện Nitro GraphQL IDE.
-
-### 4. gRPC nội bộ (`File.GrpcService` ↔ `File.Api`)
-
-- Hợp đồng dùng chung: [file_processing.proto](src/File.GrpcService/Protos/file_processing.proto) (`service FileProcessor`).
-- Hai thủ tục RPC Unary:
-  - `Ping(PingRequest) returns (PingReply)`: kiểm tra kết nối nội bộ với deadline ngắn và `CancellationToken`.
-  - `ProcessFile(ProcessFileRequest) returns (ProcessFileReply)`: xử lý tệp gốc tại `{Storage:RootPath}/uploads`, ghi kết quả vào `{Storage:RootPath}/results` (ví dụ nén `.zip` kèm `manifest.txt`).
-- `File.Api` cấu hình địa chỉ gRPC qua `Grpc:FileProcessorUrl` và thời hạn `Grpc:DeadlineSeconds` trong `appsettings.json` (không gắn cứng URL trong mã nguồn), bắt `RpcException` để chuyển trạng thái Job sang `Failed` nếu dịch vụ gRPC gặp sự cố hoặc quá hạn.
-
-### Trạng thái & Loại xử lý
-
-- **JobType:** `Thumbnail`, `ConvertFormat`, `Compress`
-- **Status:** `Pending` → `Processing` → `Completed` / `Failed`
+- **SignalR Hub:** `/hubs/job-status` (`WatchJob(jobId)` → `JobStatusChanged`).
+- **GraphQL:** `POST /graphql` & Nitro IDE tại `GET /graphql`.
 
 ---
 
@@ -121,38 +118,38 @@ AsyncFileProcessor/
 
 ### Yêu cầu
 - [.NET 9 SDK](https://dotnet.microsoft.com/download)
+- [Docker](https://www.docker.com/) (để chạy RabbitMQ broker) hoặc RabbitMQ cục bộ trên cổng `5672`
 
-### Chạy hệ thống (3 terminal)
+### Chạy hệ thống (4 terminal)
 
-**Terminal 1 — Khởi động dịch vụ gRPC nội bộ (`File.GrpcService`):**
+**Terminal 1 — Khởi động RabbitMQ (Docker):**
 
 ```bash
-dotnet run --project src/File.GrpcService --urls http://localhost:5001
+docker run --name asyncfile-rabbitmq --rm -p 5672:5672 -p 15672:15672 rabbitmq:management
 ```
+> Giao diện quản trị RabbitMQ Management UI: `http://localhost:15672` (tài khoản `guest` / `guest`).
 
-**Terminal 2 — Khởi động API hướng máy khách (`File.Api`):**
+**Terminal 2 — Khởi động dịch vụ xử lý nền (`Processing.Worker`):**
+
+```bash
+dotnet run --project src/Processing.Worker
+```
+> Có thể mở thêm terminal chạy thêm một tiến trình `Processing.Worker` nữa để quan sát cơ chế Competing Consumers (chia tải giữa nhiều Worker).
+
+**Terminal 3 — Khởi động API (`File.Api`):**
 
 ```bash
 dotnet run --project src/File.Api --urls http://localhost:5000
 ```
 
-**Terminal 3 — Chạy Client demo 13 bước:**
+**Terminal 4 — Chạy Client demo 11 bước:**
 
 ```bash
 dotnet run --project src/File.Client -- http://localhost:5000
 ```
 
-Kết quả mong đợi ở client:
+### Kịch bản kiểm thử đề xuất
 
-```
-✓ API sẵn sàng: {"healthy":true,"grpc":{"connected":true,"service":"File.GrpcService","status":"running"}}
-✓ Đã kết nối SignalR...
-✓ Job đã tạo:  Status = Pending  ← trạng thái ban đầu (REST)
-◉ [SignalR] Job <id> → Processing
-◉ [SignalR] Job <id> → Completed
-✓ Trạng thái REST xác nhận: Completed (ResultFileName = demo_image.zip)
-✓ Tải thành công (HTTP 200): demo_image.zip (... bytes)
-✔ Demo Buổi 5 hoàn tất — REST + SignalR + GraphQL + gRPC nội bộ hoạt động đúng chuẩn.
-```
-
-> **Kiểm thử kịch bản lỗi gRPC:** Thử dừng `File.GrpcService` ở Terminal 1 rồi chạy lại `File.Client`. Khi đó `/health` báo `grpc.connected = false` (`Unavailable` hoặc `DeadlineExceeded`) và job được đẩy sang `Failed` qua SignalR với thông điệp `gRPC [Unavailable]: ...`.
+1. **Hoạt động bình thường:** `File.Client` trả về `201 Created` ngay lập tức; sau vài giây ở cửa sổ `Processing.Worker` xuất hiện log hoàn tất 3 job (`Compress`, `Thumbnail`, `ConvertFormat`) và tạo 3 tệp kết quả trong `D:/app/storage/results/`.
+2. **Tách rời thời gian (Worker dừng):** Dừng `Processing.Worker`, chạy `File.Client` để đẩy job mới → `File.Api` vẫn trả `201 Created`, thông điệp nằm bền vững trong `file_processing_queue`. Khi bật lại `Processing.Worker`, toàn bộ job tồn đọng tự động được lấy ra xử lý.
+3. **Nhiều Worker cạnh tranh:** Mở 2 terminal cùng chạy `dotnet run --project src/Processing.Worker` rồi chạy `File.Client` gửi 3 job → quan sát 3 job được phân phối luân phiên giữa 2 Worker mà không trùng lặp.
