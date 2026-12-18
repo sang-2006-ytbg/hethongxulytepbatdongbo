@@ -3,21 +3,20 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 using Shared.Contracts.Dtos;
-using Shared.Contracts.Messaging;
 
 // URL API từ tham số dòng lệnh, mặc định http://localhost:5000
 var apiBaseUrl = args.Length > 0 ? args[0].TrimEnd('/') : "http://localhost:5000";
 
 using var http = new HttpClient { BaseAddress = new Uri(apiBaseUrl) };
 
-Console.WriteLine("╔══════════════════════════════════════════════════════╗");
-Console.WriteLine("║      HỆ THỐNG XỬ LÝ TỆP BẤT ĐỒNG BỘ — CLIENT      ║");
-Console.WriteLine($"║      API: {apiBaseUrl,-42} ║");
-Console.WriteLine("╚══════════════════════════════════════════════════════╝");
+Console.WriteLine("╔══════════════════════════════════════════════════════════╗");
+Console.WriteLine("║        HỆ THỐNG XỬ LÝ TỆP BẤT ĐỒNG BỘ — CLIENT          ║");
+Console.WriteLine($"║        API: {apiBaseUrl,-44} ║");
+Console.WriteLine("╚══════════════════════════════════════════════════════════╝");
 Console.WriteLine();
 
-// ─── 1. Kiểm tra API health ──────────────────────────────────────────────────
-Console.WriteLine("▶ [1] Kiểm tra trạng thái API...");
+// ─── 1. Kiểm tra API health (gRPC + RabbitMQ) ───────────────────────────────
+Console.WriteLine("▶ [1] Kiểm tra trạng thái API và các kết nối...");
 try
 {
     var health = await http.GetStringAsync("/health");
@@ -32,167 +31,87 @@ catch
 }
 Console.WriteLine();
 
-// ─── 2. Kết nối SignalR Hub ──────────────────────────────────────────────────
-// 3.2.3: Xây dựng kết nối SignalR với tự động kết nối lại
-Console.WriteLine("▶ [2] Kết nối SignalR tới /hubs/job-status...");
-
-await using var connection = new HubConnectionBuilder()
+// ─── 2. Kiểm tra kênh SignalR Hub (Buổi 3) ──────────────────────────────────
+Console.WriteLine("▶ [2] Kiểm tra kết nối SignalR tới /hubs/job-status...");
+await using (var connection = new HubConnectionBuilder()
     .WithUrl($"{apiBaseUrl}/hubs/job-status")
-    .WithAutomaticReconnect()           // 3.2.5: Tự động kết nối lại khi mất kết nối
-    .Build();
-
-// Nguồn hoàn thành — chờ khi nhận được trạng thái Completed hoặc Failed
-var jobCompletedSource = new TaskCompletionSource();
-
-// 3.2.3: Đăng ký hàm xử lý thông điệp từ máy chủ
-connection.On<JobStatusMessage>("JobStatusChanged", message =>
+    .WithAutomaticReconnect()
+    .Build())
 {
-    var color = message.Status switch
-    {
-        "Processing" => ConsoleColor.Yellow,
-        "Completed"  => ConsoleColor.Green,
-        "Failed"     => ConsoleColor.Red,
-        _            => ConsoleColor.Gray,
-    };
-    Console.ForegroundColor = color;
-    Console.WriteLine(
-        $"   ◉ [SignalR] Job {message.JobId} → {message.Status} lúc {message.UpdatedAt:HH:mm:ss}");
-    Console.ResetColor();
-
-    if (message.Status is "Completed" or "Failed")
-        jobCompletedSource.TrySetResult();
-});
-
-// 3.2.5: Vòng đời kết nối
-connection.Reconnecting  += _ => { Console.WriteLine("   [Lifecycle] Đang kết nối lại..."); return Task.CompletedTask; };
-connection.Reconnected   += _ => { Console.WriteLine("   [Lifecycle] Đã kết nối lại.");    return Task.CompletedTask; };
-connection.Closed        += _ => { Console.WriteLine("   [Lifecycle] Kết nối đã đóng.");   return Task.CompletedTask; };
-
-await connection.StartAsync();
-Console.WriteLine($"   ✓ Đã kết nối SignalR (ConnectionId: {connection.ConnectionId![..8]}…)");
+    await connection.StartAsync();
+    Console.WriteLine($"   ✓ SignalR Hub sẵn sàng (ConnectionId: {connection.ConnectionId![..8]}…)");
+}
 Console.WriteLine();
 
 // ─── 3. Tải tệp lên (POST /files) qua multipart/form-data ───────────────────
-Console.WriteLine("▶ [3] Đăng ký tệp vào hệ thống (POST /files)...");
+Console.WriteLine("▶ [3] Tải tệp văn bản và tệp ảnh mẫu lên hệ thống (POST /files)...");
 
-var demoFilePath = Path.Combine(Path.GetTempPath(), "demo_image.txt");
-await System.IO.File.WriteAllTextAsync(demoFilePath,
-    "FILE NÀY DÙNG ĐỂ DEMO — Hệ thống xử lý tệp bất đồng bộ\nSinh viên: Nguyễn Trung Sáng");
+var textFilePath = Path.Combine(Path.GetTempPath(), "demo_document.txt");
+await File.WriteAllTextAsync(textFilePath,
+    "FILE NÀY DÙNG ĐỂ DEMO — Hệ thống xử lý tệp bất đồng bộ (Buổi 6: RabbitMQ + Worker)\nSinh viên: Nguyễn Trung Sáng");
 
-using var form        = new MultipartFormDataContent();
-using var fileContent = new StreamContent(System.IO.File.OpenRead(demoFilePath));
-fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/plain");
-form.Add(fileContent, "file", "demo_image.txt");
+var bmpFilePath = Path.Combine(Path.GetTempPath(), "demo_banner.bmp");
+await CreateSampleBmpAsync(bmpFilePath, width: 400, height: 200);
 
-var uploadResponse = await http.PostAsync("/files", form);
-if (uploadResponse.StatusCode != HttpStatusCode.Created)
-{
-    await PrintErrorAsync(uploadResponse, "POST /files");
+var uploadedTextFile  = await UploadFileAsync(http, textFilePath, "demo_document.txt", "text/plain");
+var uploadedImageFile = await UploadFileAsync(http, bmpFilePath,  "demo_banner.bmp",   "image/bmp");
+if (uploadedTextFile is null || uploadedImageFile is null)
     return;
-}
 
-var uploadedFile = await uploadResponse.Content.ReadFromJsonAsync<FileDto>();
-Console.WriteLine($"   ✓ Tệp đã đăng ký:");
-Console.WriteLine($"     FileId          = {uploadedFile!.Id}");
-Console.WriteLine($"     OriginalFileName= {uploadedFile.OriginalFileName}");
-Console.WriteLine($"     ContentType     = {uploadedFile.ContentType}");
-Console.WriteLine($"     SizeBytes       = {uploadedFile.SizeBytes}");
+Console.WriteLine($"   ✓ Đã tải tệp 1: [{uploadedTextFile.Id}] {uploadedTextFile.OriginalFileName} ({uploadedTextFile.SizeBytes} bytes)");
+Console.WriteLine($"   ✓ Đã tải tệp 2: [{uploadedImageFile.Id}] {uploadedImageFile.OriginalFileName} ({uploadedImageFile.SizeBytes} bytes)");
 Console.WriteLine();
 
-// ─── 4. Tạo job xử lý tệp (POST /jobs) ─────────────────────────────────────
-Console.WriteLine("▶ [4] Tạo job xử lý tệp (POST /jobs) — loại: Compress...");
-var createJobRequest = new CreateJobRequest(
-    FileId:       uploadedFile.Id,
-    JobType:      "Compress",
-    TargetFormat: null
-);
+// ─── 4. Đưa 3 job vào hàng đợi RabbitMQ qua POST /jobs ──────────────────────
+Console.WriteLine("▶ [4] Tạo 3 job xử lý bất đồng bộ (POST /jobs → RabbitMQ file_processing_queue)...");
 
-var createJobResponse = await http.PostAsJsonAsync("/jobs", createJobRequest);
-if (createJobResponse.StatusCode != HttpStatusCode.Created)
-{
-    await PrintErrorAsync(createJobResponse, "POST /jobs");
+var job1 = await CreateJobAsync(http, uploadedTextFile.Id,  "Compress",      null);
+var job2 = await CreateJobAsync(http, uploadedImageFile.Id, "Thumbnail",     null);
+var job3 = await CreateJobAsync(http, uploadedImageFile.Id, "ConvertFormat", "webp");
+
+if (job1 is null || job2 is null || job3 is null)
     return;
-}
 
-var createdJob = await createJobResponse.Content.ReadFromJsonAsync<JobDto>();
-Console.WriteLine($"   ✓ Job đã tạo:");
-Console.WriteLine($"     JobId   = {createdJob!.Id}");
-Console.WriteLine($"     JobType = {createdJob.JobType}");
-Console.WriteLine($"     Status  = {createdJob.Status}  ← trạng thái ban đầu (REST)");
-Console.WriteLine();
-
-// ─── 5. Đăng ký theo dõi job qua SignalR (WatchJob) ─────────────────────────
-// 3.2.4: Tham gia nhóm theo dõi để nhận thông báo đúng địa chỉ
-Console.WriteLine("▶ [5] Đăng ký theo dõi job qua SignalR (WatchJob)...");
-await connection.InvokeAsync("WatchJob", createdJob.Id.ToString());
-Console.WriteLine($"   ✓ Đang theo dõi nhóm job:{createdJob.Id}");
-Console.WriteLine($"   Đang chờ thông báo trạng thái từ máy chủ...");
-Console.WriteLine();
-
-// ─── 6. Chờ SignalR đẩy trạng thái Completed/Failed (tối đa 10 giây) ────────
-Console.WriteLine("▶ [6] Nhận thông báo thời gian thực qua SignalR:");
-var completed = await Task.WhenAny(
-    jobCompletedSource.Task,
-    Task.Delay(TimeSpan.FromSeconds(10)));
-
-if (completed != jobCompletedSource.Task)
-    Console.WriteLine("   ⚠ Quá thời gian chờ thông báo SignalR (10 giây).");
-Console.WriteLine();
-
-// ─── 7. Đọc lại trạng thái cuối bằng REST (xác nhận đồng bộ) ────────────────
-// Đây là điểm khác biệt với Buổi 2: máy khách chủ động gọi REST để xác nhận
-// sau khi SignalR báo xong — không phải polling liên tục.
-Console.WriteLine("▶ [7] Xác nhận trạng thái cuối bằng REST (GET /jobs/{id})...");
-var latestJob = await http.GetFromJsonAsync<JobDto>($"/jobs/{createdJob.Id}");
-Console.ForegroundColor = latestJob?.Status == "Completed" ? ConsoleColor.Green : ConsoleColor.Red;
-Console.WriteLine($"   ✓ Trạng thái REST xác nhận: {latestJob?.Status}");
-if (latestJob?.Status == "Completed")
-{
-    Console.WriteLine($"     ResultFileName  = {latestJob.ResultFileName}");
-    Console.WriteLine($"     ResultSizeBytes = {latestJob.ResultSizeBytes}");
-    Console.WriteLine($"     DownloadUrl     = {latestJob.DownloadUrl}");
-}
-else if (!string.IsNullOrWhiteSpace(latestJob?.ErrorMessage))
-{
-    Console.WriteLine($"     ErrorMessage    = {latestJob.ErrorMessage}");
-}
+Console.ForegroundColor = ConsoleColor.Green;
+Console.WriteLine($"   ✓ API phản hồi ngay (201 Created — không chờ xử lý xong):");
 Console.ResetColor();
+Console.WriteLine($"     - Job 1 [{job1.Id}] Compress      | Status = {job1.Status}");
+Console.WriteLine($"     - Job 2 [{job2.Id}] Thumbnail     | Status = {job2.Status}");
+Console.WriteLine($"     - Job 3 [{job3.Id}] ConvertFormat | Status = {job3.Status}");
+Console.WriteLine("   ℹ Processing.Worker sẽ nhận 3 thông điệp từ RabbitMQ, xử lý tệp thật và lưu vào thư mục results/.");
 Console.WriteLine();
 
-// ─── 8. Tải tệp kết quả đã xử lý (GET /files/{id}/result) ───────────────────
-Console.WriteLine("▶ [8] Tải tệp kết quả đã xử lý bởi File.GrpcService...");
-var resultResponse = await http.GetAsync($"/files/{uploadedFile.Id}/result?jobId={createdJob.Id}");
-if (resultResponse.IsSuccessStatusCode)
-{
-    var resultBytes = await resultResponse.Content.ReadAsByteArrayAsync();
-    var fileName    = resultResponse.Content.Headers.ContentDisposition?.FileNameStar
-                      ?? resultResponse.Content.Headers.ContentDisposition?.FileName
-                      ?? latestJob?.ResultFileName;
-    Console.ForegroundColor = ConsoleColor.Green;
-    Console.WriteLine($"   ✓ Tải thành công (HTTP {(int)resultResponse.StatusCode}): {fileName} ({resultBytes.Length} bytes)");
-    Console.ResetColor();
-}
-else
-{
-    var err = await resultResponse.Content.ReadFromJsonAsync<ApiError>();
-    Console.ForegroundColor = ConsoleColor.Yellow;
-    Console.WriteLine($"   ⚠ HTTP {(int)resultResponse.StatusCode} {err?.Code}: {err?.Message}");
-    Console.ResetColor();
-}
+// ─── 5. Tra cứu trạng thái job (GET /jobs/{id}) ─────────────────────────────
+Console.WriteLine("▶ [5] Tra cứu trạng thái Job 1 bằng REST (GET /jobs/{id})...");
+var jobDetail = await http.GetFromJsonAsync<JobDto>($"/jobs/{job1.Id}");
+Console.WriteLine($"   ✓ Job [{jobDetail!.Id}] — Status: {jobDetail.Status} | File: {jobDetail.OriginalFileName}");
 Console.WriteLine();
 
-// ─── 9. Lấy danh sách jobs (GET /jobs) ──────────────────────────────────────
-Console.WriteLine("▶ [9] Lấy danh sách jobs (GET /jobs)...");
+// ─── 6. Lấy danh sách tất cả jobs (GET /jobs) ───────────────────────────────
+Console.WriteLine("▶ [6] Lấy danh sách jobs (GET /jobs)...");
 var allJobs = await http.GetFromJsonAsync<List<JobDto>>("/jobs");
 Console.WriteLine($"   ✓ Tổng số jobs: {allJobs?.Count ?? 0}");
 foreach (var j in allJobs ?? [])
     Console.WriteLine($"     - [{j.Id}] {j.JobType} | Status={j.Status} | File={j.OriginalFileName}");
 Console.WriteLine();
 
-// ─── 10. Gửi request sai JobType (kỳ vọng 400) ──────────────────────────────
-Console.WriteLine("▶ [10] Gửi job với loại xử lý không hợp lệ — kỳ vọng 400...");
+// ─── 7. Thử tải kết quả (Buổi 6 hàng đợi một chiều → Pending → 400) ──────────
+Console.WriteLine("▶ [7] Kiểm tra GET /files/{id}/result — kỳ vọng 400 JOB_NOT_COMPLETED (hàng đợi một chiều Buổi 6)...");
+var resultResponse = await http.GetAsync($"/files/{uploadedTextFile.Id}/result?jobId={job1.Id}");
+Console.WriteLine($"   HTTP {(int)resultResponse.StatusCode} {resultResponse.StatusCode}");
+if (!resultResponse.IsSuccessStatusCode)
+{
+    var err = await resultResponse.Content.ReadFromJsonAsync<ApiError>();
+    Console.ForegroundColor = ConsoleColor.Yellow;
+    Console.WriteLine($"   ⚠ {err?.Code}: {err?.Message}");
+    Console.ResetColor();
+}
+Console.WriteLine();
+
+// ─── 8. Gửi request sai JobType (kỳ vọng 400) ───────────────────────────────
+Console.WriteLine("▶ [8] Gửi job với loại xử lý không hợp lệ — kỳ vọng 400...");
 var badJobResponse = await http.PostAsJsonAsync("/jobs", new CreateJobRequest(
-    uploadedFile.Id, "invalid_type"));
+    uploadedTextFile.Id, "invalid_type"));
 Console.WriteLine($"   HTTP {(int)badJobResponse.StatusCode} {badJobResponse.StatusCode}");
 var badErr = await badJobResponse.Content.ReadFromJsonAsync<ApiError>();
 Console.ForegroundColor = ConsoleColor.Yellow;
@@ -200,8 +119,7 @@ Console.WriteLine($"   ⚠ {badErr?.Code}: {badErr?.Message}");
 Console.ResetColor();
 Console.WriteLine();
 
-// ─── 11. GraphQL — Truy vấn rút gọn (tránh over-fetching) ───────────────────
-// 4.1.2 & 4.3.2: Máy khách chỉ chọn đúng trường cần dùng, không lấy dư dữ liệu.
+// ─── 9. GraphQL — Truy vấn rút gọn (tránh over-fetching) ────────────────────
 var compactQuery = """
 query {
   files {
@@ -213,11 +131,10 @@ query {
 """;
 await SendGraphqlQueryAsync(
     http,
-    "▶ [11] GraphQL — Truy vấn rút gọn danh sách tệp (chỉ id, originalFileName, sizeBytes)",
+    "▶ [9] GraphQL — Truy vấn rút gọn danh sách tệp (chỉ id, originalFileName, sizeBytes)",
     compactQuery);
 
-// ─── 12. GraphQL — Truy vấn tổng hợp & lồng quan hệ (tránh under-fetching) ─
-// Gom thống kê hệ thống + job Completed + tệp gốc trong 1 request POST /graphql duy nhất.
+// ─── 10. GraphQL — Truy vấn tổng hợp & lồng quan hệ ─────────────────────────
 var dashboardQuery = """
 query {
   summary {
@@ -228,13 +145,10 @@ query {
     completedCount
     failedCount
   }
-  jobs(status: "Completed") {
+  jobs {
     id
     jobType
     status
-    resultFileName
-    resultSizeBytes
-    downloadUrl
     file {
       originalFileName
       contentType
@@ -244,11 +158,10 @@ query {
 """;
 await SendGraphqlQueryAsync(
     http,
-    "▶ [12] GraphQL — Truy vấn tổng hợp Dashboard (summary + jobs lồng file)",
+    "▶ [10] GraphQL — Truy vấn tổng hợp Dashboard (summary + jobs lồng file)",
     dashboardQuery);
 
-// ─── 13. GraphQL — Truy vấn trường không hợp lệ (kiểm tra ràng buộc Schema) ─
-// Chứng minh máy chủ kiểm soát lược đồ chặt chẽ (storedPath không được công bố).
+// ─── 11. GraphQL — Truy vấn trường không hỗ trợ ─────────────────────────────
 var invalidQuery = """
 query {
   files {
@@ -259,14 +172,94 @@ query {
 """;
 await SendGraphqlQueryAsync(
     http,
-    "▶ [13] GraphQL — Truy vấn trường không hỗ trợ (kỳ vọng lỗi Schema)",
+    "▶ [11] GraphQL — Truy vấn trường không hỗ trợ (kỳ vọng lỗi Schema)",
     invalidQuery);
 
 Console.ForegroundColor = ConsoleColor.Green;
-Console.WriteLine("✔ Demo Buổi 5 hoàn tất — REST + SignalR + GraphQL + gRPC nội bộ hoạt động đúng chuẩn.");
+Console.WriteLine("✔ Demo Buổi 6 hoàn tất — File.Api đã đẩy Job vào RabbitMQ để Processing.Worker xử lý nền.");
 Console.ResetColor();
 
 // ─── Hàm tiện ích ────────────────────────────────────────────────────────────
+
+static async Task<FileDto?> UploadFileAsync(
+    HttpClient http,
+    string     filePath,
+    string     fileName,
+    string     contentType)
+{
+    using var form        = new MultipartFormDataContent();
+    using var fileContent = new StreamContent(File.OpenRead(filePath));
+    fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+    form.Add(fileContent, "file", fileName);
+
+    var response = await http.PostAsync("/files", form);
+    if (response.StatusCode != HttpStatusCode.Created)
+    {
+        await PrintErrorAsync(response, $"POST /files ({fileName})");
+        return null;
+    }
+
+    return await response.Content.ReadFromJsonAsync<FileDto>();
+}
+
+static async Task<JobDto?> CreateJobAsync(
+    HttpClient http,
+    Guid       fileId,
+    string     jobType,
+    string?    targetFormat)
+{
+    using var request = new HttpRequestMessage(HttpMethod.Post, "/jobs");
+    request.Headers.Add("X-Correlation-Id", Guid.NewGuid().ToString());
+    request.Content = JsonContent.Create(new CreateJobRequest(fileId, jobType, targetFormat));
+
+    var response = await http.SendAsync(request);
+    if (response.StatusCode != HttpStatusCode.Created)
+    {
+        await PrintErrorAsync(response, $"POST /jobs ({jobType})");
+        return null;
+    }
+
+    return await response.Content.ReadFromJsonAsync<JobDto>();
+}
+
+static async Task CreateSampleBmpAsync(string outputPath, int width, int height)
+{
+    // Tạo ảnh BMP 24-bit hợp lệ (không nén) để kiểm thử ImageSharp Thumbnail & ConvertFormat
+    var rowStride  = (width * 3 + 3) & ~3;
+    var pixelBytes = rowStride * height;
+    var fileSize   = 54 + pixelBytes;
+    var data       = new byte[fileSize];
+
+    // BITMAPFILEHEADER (14 bytes)
+    data[0] = (byte)'B';
+    data[1] = (byte)'M';
+    BitConverter.TryWriteBytes(data.AsSpan(2, 4), fileSize);
+    BitConverter.TryWriteBytes(data.AsSpan(10, 4), 54);
+
+    // BITMAPINFOHEADER (40 bytes)
+    BitConverter.TryWriteBytes(data.AsSpan(14, 4), 40);
+    BitConverter.TryWriteBytes(data.AsSpan(18, 4), width);
+    BitConverter.TryWriteBytes(data.AsSpan(22, 4), height);
+    BitConverter.TryWriteBytes(data.AsSpan(26, 2), (short)1);
+    BitConverter.TryWriteBytes(data.AsSpan(28, 2), (short)24);
+    BitConverter.TryWriteBytes(data.AsSpan(34, 4), pixelBytes);
+
+    // Dữ liệu điểm ảnh gradient đơn giản (BGR)
+    for (var y = 0; y < height; y++)
+    {
+        var rowOffset = 54 + y * rowStride;
+        for (var x = 0; x < width; x++)
+        {
+            var idx = rowOffset + x * 3;
+            data[idx]     = (byte)(x * 255 / width);   // Blue
+            data[idx + 1] = (byte)(y * 255 / height);  // Green
+            data[idx + 2] = 180;                       // Red
+        }
+    }
+
+    await File.WriteAllBytesAsync(outputPath, data);
+}
+
 static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)
 {
     Console.WriteLine(title);
