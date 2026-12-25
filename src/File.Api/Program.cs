@@ -37,6 +37,9 @@ builder.Services.AddSingleton(sp =>
 // 6.3.1: Đăng ký Producer đẩy công việc xử lý tệp vào RabbitMQ
 builder.Services.AddSingleton<RabbitMqPublisher>();
 
+// 7.3.2: Đăng ký Subscriber lắng nghe sự kiện từ Topic Exchange và đẩy SignalR
+builder.Services.AddHostedService<JobEventsSubscriber>();
+
 var app = builder.Build();
 
 // Đọc hoặc gán X-Correlation-Id xuyên suốt mọi request tới File.Api
@@ -59,10 +62,12 @@ app.MapGet("/", (IConfiguration config) => Results.Ok(new
 {
     service         = "File.Api",
     status          = "running",
-    version         = "buoi-6",
+    version         = "buoi-7",
     graphqlEndpoint = "/graphql",
     grpcTarget      = config["Grpc:FileProcessorUrl"],
-    rabbitMqQueue   = config["RabbitMq:QueueName"]
+    rabbitMqQueue   = config["RabbitMq:QueueName"],
+    eventsExchange  = config["RabbitMq:EventsExchange"],
+    apiEventsQueue  = config["RabbitMq:ApiEventsQueue"]
 }));
 
 app.MapGet("/health", async (

@@ -104,7 +104,7 @@ public sealed class RabbitMqPublisher : IAsyncDisposable
             if (_connection is not null)
                 await _connection.DisposeAsync();
 
-            var factory = BuildConnectionFactory();
+            var factory = RabbitMqConnectionHelper.BuildFactory(_configuration);
             _connection = await factory.CreateConnectionAsync(ct);
             return _connection;
         }
@@ -112,32 +112,6 @@ public sealed class RabbitMqPublisher : IAsyncDisposable
         {
             _connectLock.Release();
         }
-    }
-
-    private ConnectionFactory BuildConnectionFactory()
-    {
-        var hostName = _configuration["RabbitMq:HostName"];
-        if (string.IsNullOrWhiteSpace(hostName))
-            throw new InvalidOperationException("Thiếu cấu hình RabbitMq:HostName.");
-
-        var port = _configuration.GetValue<int?>("RabbitMq:Port")
-            ?? throw new InvalidOperationException("Thiếu cấu hình RabbitMq:Port.");
-
-        var userName = _configuration["RabbitMq:UserName"]
-            ?? throw new InvalidOperationException("Thiếu cấu hình RabbitMq:UserName.");
-
-        var password = _configuration["RabbitMq:Password"]
-            ?? throw new InvalidOperationException("Thiếu cấu hình RabbitMq:Password.");
-
-        return new ConnectionFactory
-        {
-            HostName                = hostName,
-            Port                    = port,
-            UserName                = userName,
-            Password                = password,
-            AutomaticRecoveryEnabled = true,
-            NetworkRecoveryInterval  = TimeSpan.FromSeconds(10),
-        };
     }
 
     public async ValueTask DisposeAsync()
