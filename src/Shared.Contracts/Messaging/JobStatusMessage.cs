@@ -7,4 +7,7 @@ namespace Shared.Contracts.Messaging;
 public record JobStatusMessage(
     Guid            JobId,
     string          Status,
-    DateTimeOffset  UpdatedAt);
+    DateTimeOffset  UpdatedAt,
+    string?         ResultFileName  = null,
+    long?           ResultSizeBytes = null,
+    string?         ErrorMessage    = null);
