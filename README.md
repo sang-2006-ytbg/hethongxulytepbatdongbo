@@ -8,21 +8,29 @@
 
 ## Mô tả dự án
 
-Hệ thống cho phép người dùng tải tệp lên và yêu cầu xử lý nền (`Compress`, `Thumbnail`, `ConvertFormat`). `File.Api` tiếp nhận yêu cầu qua REST, đóng gói thông điệp `JobQueuedMessage` vào hàng đợi bền vững `file_processing_queue` trên **RabbitMQ** rồi phản hồi ngay lập tức cho client. Dịch vụ nền **`Processing.Worker`** lắng nghe hàng đợi, xử lý tệp thật bằng `System.IO.Compression` và `SkiaSharp`, lưu kết quả vào thư mục chia sẻ và xác nhận thủ công (`BasicAckAsync`).
+Hệ thống cho phép người dùng tải tệp lên và yêu cầu xử lý nền (`Compress`, `Thumbnail`, `ConvertFormat`). Kiến trúc kết hợp đa mô hình giao tiếp (MEP) phân tán:
 
-Ngoài luồng hàng đợi bất đồng bộ, hệ thống vẫn duy trì điểm cuối GraphQL (`/graphql`), SignalR Hub (`/hubs/job-status`) và dịch vụ gRPC nội bộ (`File.GrpcService`) đã xây dựng ở các buổi trước.
+1. **RESTful API & GraphQL (`File.Api`):** Tiếp nhận tệp và tạo job (`Pending`), trả ngay `201 Created`, đồng thời hỗ trợ truy vấn linh hoạt theo trường qua `/graphql`.
+2. **Hàng đợi bất đồng bộ (`RabbitMQ Queue: file_processing_queue`):** Tách rời `File.Api` và `Processing.Worker` về mặt thời gian; `Processing.Worker` xử lý tệp thật (`ZipArchive`, `SkiaSharp`) và xác nhận thủ công (`BasicAckAsync`).
+3. **Kiến trúc hướng sự kiện & Pub/Sub (`RabbitMQ Topic Exchange: file.events`):** Sau mỗi chuyển đổi trạng thái (`job.processing`, `job.completed`, `job.failed`), `Processing.Worker` phát sự kiện `JobStatusChangedEvent` lên Topic Exchange trước khi Ack. Nhiều subscriber độc lập (`File.Api` và `Audit.Subscriber`) cùng nhận bản sao sự kiện mà không phụ thuộc trực tiếp vào Worker.
+4. **Thời gian thực (`SignalR Hub: /hubs/job-status`):** `JobEventsSubscriber` trong `File.Api` cập nhật kho trạng thái (kèm khử trùng lặp bằng `EventId`) và đẩy cập nhật thời gian thực tới client đang theo dõi job qua SignalR, khép kín vòng phản hồi.
 
 Kiến trúc hệ thống (hiện tại):
 
 ```
-Client ──HTTP/REST + GraphQL──▶  File.Api  ──(Put, Persistent)──▶  RabbitMQ (file_processing_queue)
-   │                                │                                         │
-   │ ◀──SignalR (Hub)───────────────┘                                         ▼ (Consume, autoAck=false)
-   │                                                                   Processing.Worker
-   └────────────────── [File Storage: uploads/ & results/] ◀──────────────────┘
+Client ──HTTP/REST + GraphQL──▶ File.Api ──(Put, Persistent)──▶ RabbitMQ Queue (file_processing_queue)
+  ▲                                │ ▲                                        │
+  │                                │ │ (Subscribe: job.*)                     ▼ (Consume, autoAck=false)
+  └── SignalR (JobStatusChanged) ──┘ │                                 Processing.Worker
+                                     │                                        │ (Publish Events)
+                                     └────── RabbitMQ Topic Exchange ◀────────┘
+                                                  (file.events)
+                                                       │
+                                                       ▼ (Subscribe: job.* / job.completed / #)
+                                                Audit.Subscriber (độc lập)
 ```
 
-> **Trạng thái hiện tại (Buổi 6):** Đã hoàn chỉnh luồng Producer (`File.Api` + `RabbitMqPublisher`) → Broker (`RabbitMQ`) → Consumer (`Processing.Worker` xử lý tệp thật). Lưu trữ metadata hiện tại  vẫn dùng `InMemoryAppStore` và hàng đợi chạy một chiều (chưa có sự kiện phản hồi từ Worker về API).
+> **Trạng thái hiện tại (Buổi 7):** Hoàn thiện vòng phản hồi hướng sự kiện (EDA + Pub/Sub qua RabbitMQ Topic Exchange), khử trùng lặp bằng `EventId`, đẩy kết quả thời gian thực qua SignalR và cho phép client tải kết quả thật qua `GET /files/{id}/result`. Lưu trữ metadata hiện vẫn dùng `InMemoryAppStore` thread-safe.
 
 ---
 
@@ -32,7 +40,7 @@ Client ──HTTP/REST + GraphQL──▶  File.Api  ──(Put, Persistent)─�
 AsyncFileProcessor/
 ├── AsyncFileProcessor.sln
 ├── src/
-│   ├── Shared.Contracts/                ← DTOs, Constants, Messages dùng chung
+│   ├── Shared.Contracts/                ← DTOs, Constants, Queue & Event Contracts
 │   │   ├── Constants/
 │   │   │   ├── JobStatuses.cs           ← Pending, Processing, Completed, Failed
 │   │   │   └── JobTypes.cs              ← Thumbnail, ConvertFormat, Compress
@@ -40,15 +48,17 @@ AsyncFileProcessor/
 │   │   │   ├── ApiError.cs
 │   │   │   ├── FileDtos.cs
 │   │   │   ├── JobDtos.cs
-│   │   │   └── GraphqlDtos.cs           ← GraphqlRequest/Response, SystemSummaryDto
+│   │   │   └── GraphqlDtos.cs
 │   │   └── Messaging/
-│   │       ├── JobQueuedMessage.cs      ← Thông điệp đưa vào hàng đợi RabbitMQ
-│   │       ├── JobStatusMessage.cs      ← Thông điệp SignalR
-│   │       └── QueueNames.cs            ← Hằng số tên hàng đợi (file_processing_queue)
+│   │       ├── QueueNames.cs            ← Hàng đợi công việc (file_processing_queue)
+│   │       ├── EventBusNames.cs         ← Topic Exchange (file.events) & RoutingKeys (job.*)
+│   │       ├── JobQueuedMessage.cs      ← Thông điệp đẩy job vào hàng đợi
+│   │       ├── JobStatusChangedEvent.cs ← Sự kiện EDA (EventId, EventType, Version, kết quả)
+│   │       └── JobStatusMessage.cs      ← Thông điệp SignalR
 │   │
-│   ├── File.Api/                        ← API hướng máy khách (Minimal API .NET 9 + Producer)
+│   ├── File.Api/                        ← API hướng máy khách (Minimal API .NET 9)
 │   │   ├── Data/
-│   │   │   ├── AppStore.cs              ← IAppStore + InMemoryAppStore
+│   │   │   ├── AppStore.cs              ← IAppStore + InMemoryAppStore (thread-safe clone)
 │   │   │   └── Entities/                ← FileEntity, JobEntity
 │   │   ├── Endpoints/
 │   │   │   ├── FileEndpoints.cs         ← POST/GET /files, GET /files/{id}/result
@@ -56,13 +66,22 @@ AsyncFileProcessor/
 │   │   ├── GraphQL/                     ← Điểm cuối GraphQL (/graphql)
 │   │   ├── Hubs/                        ← SignalR Hubs (/hubs/job-status)
 │   │   ├── Messaging/
-│   │   │   └── RabbitMqPublisher.cs     ← Producer gửi JobQueuedMessage vào RabbitMQ
-│   │   └── Program.cs                   ← Đăng ký DI, CorrelationId, /health
+│   │   │   ├── RabbitMqConnectionHelper.cs
+│   │   │   ├── RabbitMqPublisher.cs     ← Producer gửi JobQueuedMessage
+│   │   │   └── JobEventsSubscriber.cs   ← Subscriber nhận sự kiện → Store + SignalR bridge
+│   │   └── Program.cs
 │   │
-│   ├── Processing.Worker/               ← Dịch vụ xử lý nền RabbitMQ Consumer (Buổi 6)
+│   ├── Processing.Worker/               ← Dịch vụ xử lý nền & Event Publisher (Buổi 6–7)
 │   │   ├── Services/
-│   │   │   └── FileProcessorService.cs  ← Xử lý thật: Compress, Thumbnail, ConvertFormat
-│   │   ├── Worker.cs                    ← BackgroundService lắng nghe queue, Ack/Nack thủ công
+│   │   │   ├── FileProcessorService.cs  ← Xử lý thật: Compress, Thumbnail, ConvertFormat
+│   │   │   └── JobEventPublisher.cs     ← Phát job.processing / job.completed / job.failed
+│   │   ├── Worker.cs
+│   │   ├── appsettings.json
+│   │   ├── appsettings.Development.json
+│   │   └── Program.cs
+│   │
+│   ├── Audit.Subscriber/                ← Subscriber Pub/Sub độc lập ghi audit & thống kê (Buổi 7)
+│   │   ├── AuditWorker.cs               ← Nhận bản sao sự kiện theo pattern (job.*, job.completed, #)
 │   │   ├── appsettings.json
 │   │   ├── appsettings.Development.json
 │   │   └── Program.cs
@@ -72,45 +91,21 @@ AsyncFileProcessor/
 │   │   └── Services/FileProcessorGrpcService.cs
 │   │
 │   └── File.Client/                     ← Console Client kiểm thử toàn bộ luồng
-│       └── Program.cs                   ← Demo 11 bước: Health, SignalR, Upload, RabbitMQ, GraphQL
+│       └── Program.cs                   ← Demo 12 bước: Health, SignalR, Queue, Pub/Sub, tải file, GraphQL
 └── README.md
 ```
 
 ---
 
-## API & Giao tiếp
+## Hợp đồng Pub/Sub & Giao tiếp (Buổi 7)
 
-### 1. RESTful API (`File.Api`)
-
-| Method | Endpoint | Mô tả | HTTP Response |
-|--------|----------|-------|---------------|
-| `GET`  | `/` | Kiểm tra thông tin dịch vụ và cấu hình queue | `200 OK` |
-| `GET`  | `/health` | Health check kiểm tra kết nối `RabbitMQ` và `File.GrpcService` | `200 OK` |
-| `POST` | `/files` | Tải tệp lên (`multipart/form-data`) | `201 Created` |
-| `GET`  | `/files` | Danh sách tệp | `200 OK` |
-| `GET`  | `/files/{id}` | Chi tiết tệp | `200` / `404` |
-| `GET`  | `/files/{id}/result` | Tải tệp kết quả (hỗ trợ `?jobId=`) | `200` / `400` / `404` |
-| `POST` | `/jobs` | Tạo job (`Pending`) và đẩy `JobQueuedMessage` vào RabbitMQ | `201` / `503` |
-| `GET`  | `/jobs` | Danh sách jobs | `200 OK` |
-| `GET`  | `/jobs/{id}` | Trạng thái job | `200` / `404` |
-
-### 2. Hàng đợi RabbitMQ & `Processing.Worker` (Buổi 6)
-
-- **Queue:** `file_processing_queue` (`durable: true`, `exclusive: false`, `autoDelete: false`).
-- **Message:** `JobQueuedMessage` tuần tự hóa UTF-8 JSON với `ContentType = "application/json"`, `Persistent = true`, `CorrelationId` lấy từ Header `X-Correlation-Id`.
-- **Consumer (`Processing.Worker`):**
-  - Tự động kết nối lại nếu RabbitMQ chưa khởi động xong (`ConnectWithRetryAsync` + `AutomaticRecoveryEnabled = true`).
-  - Thiết lập `BasicQosAsync(prefetchCount: 1)` hỗ trợ chạy nhiều Worker cạnh tranh (Competing Consumers).
-  - Xác nhận thủ công (`autoAck: false`): `BasicAckAsync` khi xử lý xong, `BasicNackAsync(..., requeue: false)` khi payload hỏng hoặc thiếu tệp nguồn, `BasicNackAsync(..., requeue: true)` khi lỗi tạm thời.
-- **Xử lý tệp thật (`FileProcessorService`):**
-  - `Compress`: Nén tệp gốc thành `.zip` kèm `manifest.txt` bằng `ZipArchive`.
-  - `Thumbnail`: Thu nhỏ ảnh về chiều rộng `320px` giữ tỷ lệ bằng `SkiaSharp` (xuất `.png`); tự động đóng gói metadata nếu tệp không phải ảnh.
-  - `ConvertFormat`: Chuyển đổi định dạng ảnh sang `.webp` / `.jpg` / `.png`; tự động fallback nếu tệp không phải ảnh.
-
-### 3. SignalR & GraphQL (`File.Api`)
-
-- **SignalR Hub:** `/hubs/job-status` (`WatchJob(jobId)` → `JobStatusChanged`).
-- **GraphQL:** `POST /graphql` & Nitro IDE tại `GET /graphql`.
+| Thành phần | Giá trị / Kênh | Vai trò |
+|---|---|---|
+| Topic Exchange | `file.events` (`durable: true`) | Điểm phát sự kiện trung tâm từ `Processing.Worker` |
+| Routing Keys | `job.processing`, `job.completed`, `job.failed` | Phân cấp chủ đề theo trạng thái job |
+| Subscriber Queue (`File.Api`) | `file.api.job-events` (bind `job.*`, `durable: true`) | Cập nhật `IAppStore` và đẩy SignalR `JobStatusChanged` |
+| Subscriber Queue (`Audit.Subscriber`) | `file.audit.<pattern>.<id>` (bind theo tham số CLI) | Thống kê & ghi log độc lập, chứng minh 1-nhiều fan-out |
+| Idempotency & Versioning | `EventId` (`ConcurrentDictionary`) & `Version = "1.0"` | Chống xử lý trùng khi RabbitMQ giao lại thông điệp |
 
 ---
 
@@ -120,36 +115,36 @@ AsyncFileProcessor/
 - [.NET 9 SDK](https://dotnet.microsoft.com/download)
 - [Docker](https://www.docker.com/) (để chạy RabbitMQ broker) hoặc RabbitMQ cục bộ trên cổng `5672`
 
-### Chạy hệ thống (4 terminal)
+### Chạy hệ thống (5 terminal để quan sát đầy đủ Pub/Sub nhiều bên nhận)
 
 **Terminal 1 — Khởi động RabbitMQ (Docker):**
 
 ```bash
 docker run --name asyncfile-rabbitmq --rm -p 5672:5672 -p 15672:15672 rabbitmq:management
 ```
-> Giao diện quản trị RabbitMQ Management UI: `http://localhost:15672` (tài khoản `guest` / `guest`).
 
 **Terminal 2 — Khởi động dịch vụ xử lý nền (`Processing.Worker`):**
 
 ```bash
 dotnet run --project src/Processing.Worker
 ```
-> Có thể mở thêm terminal chạy thêm một tiến trình `Processing.Worker` nữa để quan sát cơ chế Competing Consumers (chia tải giữa nhiều Worker).
 
-**Terminal 3 — Khởi động API (`File.Api`):**
+**Terminal 3 — Khởi động Subscriber độc lập (`Audit.Subscriber`, tùy chọn truyền pattern định tuyến):**
+
+```bash
+dotnet run --project src/Audit.Subscriber -- job.*
+# Hoặc chỉ lắng nghe sự kiện hoàn tất:
+# dotnet run --project src/Audit.Subscriber -- job.completed
+```
+
+**Terminal 4 — Khởi động API (`File.Api`):**
 
 ```bash
 dotnet run --project src/File.Api --urls http://localhost:5000
 ```
 
-**Terminal 4 — Chạy Client demo 11 bước:**
+**Terminal 5 — Chạy Client demo 12 bước (khép kín vòng phản hồi thời gian thực & tải kết quả):**
 
 ```bash
 dotnet run --project src/File.Client -- http://localhost:5000
 ```
-
-### Kịch bản kiểm thử đề xuất
-
-1. **Hoạt động bình thường:** `File.Client` trả về `201 Created` ngay lập tức; sau vài giây ở cửa sổ `Processing.Worker` xuất hiện log hoàn tất 3 job (`Compress`, `Thumbnail`, `ConvertFormat`) và tạo 3 tệp kết quả trong `D:/app/storage/results/`.
-2. **Tách rời thời gian (Worker dừng):** Dừng `Processing.Worker`, chạy `File.Client` để đẩy job mới → `File.Api` vẫn trả `201 Created`, thông điệp nằm bền vững trong `file_processing_queue`. Khi bật lại `Processing.Worker`, toàn bộ job tồn đọng tự động được lấy ra xử lý.
-3. **Nhiều Worker cạnh tranh:** Mở 2 terminal cùng chạy `dotnet run --project src/Processing.Worker` rồi chạy `File.Client` gửi 3 job → quan sát 3 job được phân phối luân phiên giữa 2 Worker mà không trùng lặp.
