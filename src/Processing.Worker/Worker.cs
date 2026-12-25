@@ -8,12 +8,13 @@ using Shared.Contracts.Messaging;
 namespace Processing.Worker;
 
 /// <summary>
-/// Dịch vụ xử lý nền lắng nghe hàng đợi <c>file_processing_queue</c> trên RabbitMQ (Buổi 6).
-/// Áp dụng mô hình Competing Consumers với <c>autoAck: false</c> và <c>BasicAckAsync</c> / <c>BasicNackAsync</c> thủ công.
+/// Dịch vụ xử lý nền lắng nghe hàng đợi <c>file_processing_queue</c> trên RabbitMQ (Buổi 6–7).
+/// Sau khi xử lý xong tệp thật, phát sự kiện lên Topic Exchange <c>file.events</c> trước khi gọi <c>BasicAckAsync</c>.
 /// </summary>
 public sealed class Worker(
     IConfiguration       configuration,
     FileProcessorService processor,
+    JobEventPublisher    eventPublisher,
     ILogger<Worker>      logger)
     : BackgroundService
 {
@@ -46,8 +47,8 @@ public sealed class Worker(
             cancellationToken: stoppingToken);
 
         logger.LogInformation(
-            "Processing.Worker đang lắng nghe hàng đợi '{Queue}' (autoAck=false). Nhấn Ctrl+C để dừng.",
-            queueName);
+            "Processing.Worker đang lắng nghe hàng đợi '{Queue}' và phát sự kiện tới Topic Exchange '{Exchange}'. Nhấn Ctrl+C để dừng.",
+            queueName, eventPublisher.ExchangeName);
 
         try
         {
@@ -81,9 +82,11 @@ public sealed class Worker(
                     arguments:         null,
                     cancellationToken: ct);
 
+                await eventPublisher.EnsureExchangeAsync(_channel, ct);
+
                 logger.LogInformation(
-                    "[RabbitMQ] Đã kết nối tới broker {Host}:{Port} và khai báo hàng đợi '{Queue}'.",
-                    factory.HostName, factory.Port, queueName);
+                    "[RabbitMQ] Đã kết nối tới broker {Host}:{Port}, khai báo hàng đợi '{Queue}' và exchange '{Exchange}'.",
+                    factory.HostName, factory.Port, queueName, eventPublisher.ExchangeName);
                 return;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -149,7 +152,14 @@ public sealed class Worker(
 
         try
         {
-            var delayMs = configuration.GetValue("Worker:SimulatedDelayMs", 2000);
+            // Chờ ngắn để client kịp đăng ký WatchJob trước khi sự kiện Processing được đẩy qua SignalR
+            var preDelayMs = configuration.GetValue("Worker:PreProcessingDelayMs", 400);
+            if (preDelayMs > 0)
+                await Task.Delay(preDelayMs, stoppingToken);
+
+            await eventPublisher.PublishProcessingAsync(_channel, message, stoppingToken);
+
+            var delayMs = configuration.GetValue("Worker:SimulatedDelayMs", 1500);
             if (delayMs > 0)
                 await Task.Delay(delayMs, stoppingToken);
 
@@ -158,6 +168,9 @@ public sealed class Worker(
             logger.LogInformation(
                 "[Worker] Hoàn tất Job {JobId} | Kết quả: {FileName} ({Size} bytes) | Lưu tại: {Path} | CorrelationId: {CorrId}",
                 message.JobId, result.ResultFileName, result.ResultSizeBytes, result.ResultPath, message.CorrelationId);
+
+            // 7.3.1: Phát sự kiện hoàn tất lên Topic Exchange trước khi BasicAckAsync để tránh mất đồng bộ nếu lỗi giữa chừng
+            await eventPublisher.PublishCompletedAsync(_channel, message, result, stoppingToken);
 
             await _channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
         }
@@ -171,8 +184,19 @@ public sealed class Worker(
         catch (Exception ex) when (ex is FileNotFoundException or ArgumentException)
         {
             logger.LogError(ex,
-                "[Worker] Lỗi dữ liệu không thể phục hồi cho Job {JobId} | CorrelationId: {CorrId} → Nack (requeue=false).",
+                "[Worker] Lỗi dữ liệu không thể phục hồi cho Job {JobId} | CorrelationId: {CorrId} → phát job.failed & Nack (requeue=false).",
                 message.JobId, message.CorrelationId);
+
+            try
+            {
+                await eventPublisher.PublishFailedAsync(_channel, message, ex.Message, stoppingToken);
+            }
+            catch (Exception pubEx)
+            {
+                logger.LogWarning(pubEx,
+                    "[Worker] Không thể phát sự kiện job.failed cho Job {JobId}.", message.JobId);
+            }
+
             await _channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false);
         }
         catch (Exception ex)
